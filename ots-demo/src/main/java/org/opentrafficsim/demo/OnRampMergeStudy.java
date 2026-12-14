@@ -8,8 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -42,6 +45,7 @@ import org.opentrafficsim.core.dsol.OtsSimulatorInterface;
 import org.opentrafficsim.core.gtu.GtuTemplate;
 import org.opentrafficsim.core.gtu.GtuType;
 import org.opentrafficsim.core.network.LateralDirectionality;
+import org.opentrafficsim.core.network.Link;
 import org.opentrafficsim.core.network.LinkType;
 import org.opentrafficsim.core.network.Node;
 import org.opentrafficsim.core.gtu.GtuGenerator.GtuGeneratorPosition;
@@ -62,6 +66,7 @@ import org.opentrafficsim.road.gtu.strategical.LaneBasedStrategicalRoutePlannerF
 import org.opentrafficsim.road.gtu.tactical.lmrs.Lmrs;
 import org.opentrafficsim.road.gtu.tactical.lmrs.LmrsFactory;
 import org.opentrafficsim.road.gtu.tactical.util.lmrs.Synchronization;
+import org.opentrafficsim.road.network.CrossSectionLink;
 import org.opentrafficsim.road.network.Lane;
 import org.opentrafficsim.road.network.LaneKeepingPolicy;
 import org.opentrafficsim.road.network.LanePosition;
@@ -152,12 +157,14 @@ import picocli.CommandLine.Option;
  * <ul>
  * <li>{@code <run>_detectors.csv}: loop detectors per lane, 1-minute aggregation, 500 m upstream of the start of the
  * acceleration lane (B), at its start, at its end (C), 500 m downstream of its end, and on the ramp.</li>
- * <li>{@code <run>_trajectories.zip}: trajectories from 500 m upstream of the start of the acceleration lane to 500 m
- * downstream of its end, all lanes including the acceleration lane and the shoulder, with GTU type, length, leader and
- * follower.</li>
+ * <li>{@code <run>_trajectories.zip}: trajectories on the main line, the ramp lane next to it, the acceleration lane and the
+ * motorway downstream including the shoulder (links A-B, F-B, B-C, C-D), with GTU type, length, leader and follower.</li>
  * <li>{@code <run>_queues.csv}: number of vehicles waiting at the main line and ramp origins, each minute.</li>
  * <li>{@code <run>_errors.csv}: number of negative infinite accelerations the model reported, each minute. These are counted
- * instead of logged; the plan bounds each of them to -100 m/s<sup>2</sup>, which shows in the trajectories.</li>
+ * instead of logged; the plan bounds each of them to -100 m/s<sup>2</sup>, which shows in the trajectories. Also the number
+ * of vehicle pairs found overlapping (net gap below zero on a lane) in the checks on the grid of the trajectories.</li>
+ * <li>{@code <run>_overlap.csv}: the first overlap, and the states of both vehicles in the {@value #OVERLAP_HISTORY_S} s
+ * before it (position, speed, acceleration, lane change, lateral deviation, indicator, leader and follower by position).</li>
  * <li>{@code <run>_run.json}: commit, seed, time of the run and all options with their values.</li>
  * </ul>
  * Here {@code <run>} is the value of option {@code --scenario} followed by the seed.
@@ -223,6 +230,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
 
     /** Distance from the origin in which generated vehicles do not change lane, as in {@link RampMeteringDemo}. */
     static final Length NO_LANE_CHANGE_DISTANCE = Length.ofSI(300.0);
+
+    /** Duration of the history of vehicle states stored for the first overlap [s]. */
+    static final double OVERLAP_HISTORY_S = 10.0;
 
     /** Aggregation period of the detectors and of the queue output. */
     static final Duration AGGREGATION_PERIOD = Duration.ofSI(60.0);
@@ -361,6 +371,15 @@ public class OnRampMergeStudy extends AbstractSimulationScript
 
     /** Number of negative infinite accelerations reported by the model, per minute of simulation time. */
     private final Map<Integer, Integer> negativeInfiniteAccelerations = new TreeMap<>();
+
+    /** Number of overlapping pairs found in the checks, per minute of simulation time. */
+    private final Map<Integer, Integer> overlappingPairs = new TreeMap<>();
+
+    /** State of all vehicles in the last checks. */
+    private final Deque<List<GtuState>> overlapHistory = new ArrayDeque<>();
+
+    /** Output rows of the first overlap, {@code null} as long as there is none. */
+    private List<String> firstOverlap;
 
     /** Queue rows: time [s], main line queue [veh], ramp queue [veh]. */
     private final List<double[]> queues = new ArrayList<>();
@@ -511,17 +530,13 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         GtuType car = DefaultsNl.CAR;
         GtuType truck = DefaultsNl.TRUCK;
 
-        // network: main line A-B, ramp E-F-B (F-B is a separate link next to the main line, no lane changes), acceleration
-        // lane B-C, optionally a drivable shoulder C-S, measurement area A2-G, motorway until D
+        // network as in RampMeteringDemo: main line A-B, ramp E-F-B (F-B is a separate link next to the main line, no lane
+        // changes), acceleration lane B-C, motorway C-D
         double accelerationLaneEnd = ACCELERATION_LANE_START_M + ACCELERATION_LANE_LENGTH_M;
-        double areaStart = ACCELERATION_LANE_START_M - MEASUREMENT_MARGIN_M;
-        double areaEnd = accelerationLaneEnd + MEASUREMENT_MARGIN_M;
         double end = accelerationLaneEnd + DOWNSTREAM_LENGTH_M;
         Node nodeA = new Node(network, "A", new Point2d(0.0, 0.0), Direction.ZERO);
-        Node nodeA2 = new Node(network, "A2", new Point2d(areaStart, 0.0), Direction.ZERO);
         Node nodeB = new Node(network, "B", new Point2d(ACCELERATION_LANE_START_M, 0.0), Direction.ZERO);
         Node nodeC = new Node(network, "C", new Point2d(accelerationLaneEnd, 0.0), Direction.ZERO);
-        Node nodeG = new Node(network, "G", new Point2d(areaEnd, 0.0), Direction.ZERO);
         Node nodeD = new Node(network, "D", new Point2d(end, 0.0), Direction.ZERO);
         Node nodeE = new Node(network, "E", new Point2d(RAMP_START_X_M, RAMP_START_Y_M), Direction.ZERO);
         Node nodeF = new Node(network, "F", new Point2d(RAMP_END_X_M, 0.0), Direction.ZERO);
@@ -533,9 +548,7 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         LaneSpeedLimits speedLimit = new LaneSpeedLimits(SPEED_LIMIT);
         LaneSpeedLimits rampSpeedLimits = new LaneSpeedLimits(SPEED_LIMIT_RAMP);
         Length rampOffset = LANE_WIDTH.times(1.5).neg();
-        List<Lane> lanesAA2 = new LaneFactory(network, nodeA, nodeA2, freeway, sim, policy)
-                .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED).getLanes();
-        List<Lane> lanesA2B = new LaneFactory(network, nodeA2, nodeB, freeway, sim, policy)
+        List<Lane> lanesAB = new LaneFactory(network, nodeA, nodeB, freeway, sim, policy)
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED).getLanes();
         List<Lane> lanesEF = new LaneFactory(network, nodeE, nodeF, freeway, sim, policy).setOffsetEnd(rampOffset)
                 .leftToRight(0.5, LANE_WIDTH, freewayLane, rampSpeedLimits).addLanes().getLanes();
@@ -550,34 +563,32 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         // after the end of the acceleration lane, a shoulder along the main line up to D that no vehicle can use, as in
         // RampMeteringDemo and ShortMerge; the acceleration lane ends at C
         LaneType shoulderType = new LaneType("SHOULDER");
-        List<Lane> lanesAfterMerge = new LaneFactory(network, nodeC, nodeG, freeway, sim, policy)
+        List<Lane> lanesCD = new LaneFactory(network, nodeC, nodeD, freeway, sim, policy)
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED)
                 .addShoulder(LANE_WIDTH, LateralDirectionality.RIGHT, shoulderType).getLanes();
         // the shoulder is sampled, such that a vehicle on it would show in the trajectories
-        List<Lane> lanesAreaEnd = new ArrayList<>(lanesAfterMerge.get(0).getLink().getLanesAndShoulders());
-        List<Lane> lanesGD = new LaneFactory(network, nodeG, nodeD, freeway, sim, policy)
-                .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED)
-                .addShoulder(LANE_WIDTH, LateralDirectionality.RIGHT, shoulderType).getLanes();
-        this.mainOriginLinkId = lanesAA2.get(0).getLink().getId();
+        List<Lane> lanesCDAndShoulder = new ArrayList<>(lanesCD.get(0).getLink().getLanesAndShoulders());
+        this.mainOriginLinkId = lanesAB.get(0).getLink().getId();
         this.rampOriginLinkId = lanesEF.get(0).getLink().getId();
 
         // detectors, 1-minute aggregation
         Length detectorLength = Length.ZERO;
-        addDetectors("up", lanesA2B, Length.ZERO, detectorLength);
+        Length upstream = Length.ofSI(ACCELERATION_LANE_START_M - MEASUREMENT_MARGIN_M);
+        addDetectors("up", lanesAB, upstream, detectorLength);
         addDetectors("start", lanesBC, Length.ZERO, detectorLength);
-        addDetectors("end", lanesAfterMerge, Length.ZERO, detectorLength);
-        addDetectors("down", lanesGD, Length.ZERO, detectorLength);
+        addDetectors("end", lanesCD, Length.ZERO, detectorLength);
+        addDetectors("down", lanesCD, Length.ofSI(MEASUREMENT_MARGIN_M), detectorLength);
         addDetectors("ramp", lanesEF, Length.ofSI(RAMP_DETECTOR_M), detectorLength);
 
-        // trajectories, from 500 m upstream of the acceleration lane to 500 m downstream of it, including the ramp lane
-        // next to the main line and the shoulder
+        // trajectories on the links A-B, F-B, B-C and C-D, including the shoulder; the sampler records whole lanes, the area
+        // of interest from 500 m upstream of B to 500 m downstream of C is selected in the evaluation
         if (this.output)
         {
             this.sampler = RoadSampler.build(network).registerExtendedDataType(new LeaderId())
                     .registerExtendedDataType(new FollowerId()).registerFilterDataType(new FilterDataGtuType())
                     .registerFilterDataType(new FilterDataLength()).setFrequency(this.trajectoryInterval.reciprocal())
                     .create();
-            for (List<Lane> lanes : List.of(lanesA2B, lanesFB, lanesBC, lanesAreaEnd))
+            for (List<Lane> lanes : List.of(lanesAB, lanesFB, lanesBC, lanesCDAndShoulder))
             {
                 for (Lane lane : lanes)
                 {
@@ -618,10 +629,11 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         odOptions.set(OdOptions.NO_LC_DIST, NO_LANE_CHANGE_DISTANCE);
         this.generators = OdApplier.applyOd(network, od, odOptions, DefaultsNl.ROAD_USERS);
 
-        // queues at the origins, each minute
+        // queues at the origins, each minute, and overlapping vehicles, on the grid of the trajectories
         if (this.output)
         {
             sim.scheduleEventRel(AGGREGATION_PERIOD, this::measureQueues);
+            sim.scheduleEventRel(this.trajectoryInterval, this::checkOverlaps);
         }
         return network;
     }
@@ -777,6 +789,127 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         getSimulator().scheduleEventRel(AGGREGATION_PERIOD, this::measureQueues);
     }
 
+    /**
+     * Checks all lanes for vehicles that overlap their leader (net gap below zero, also across a link boundary), counts the
+     * overlapping pairs per minute, keeps the state of all vehicles of the last {@value #OVERLAP_HISTORY_S} s, and stores
+     * the history of both vehicles of the first overlap. The leader and follower are those on the lane by position, not as
+     * perceived, such that the check does not use the perception of the vehicles.
+     */
+    private void checkOverlaps()
+    {
+        double t = getSimulator().getSimulatorTime().si;
+        List<GtuState> states = new ArrayList<>();
+        List<String[]> overlaps = new ArrayList<>();
+        for (Link link : getNetwork().getLinkMap().values())
+        {
+            for (Lane lane : ((CrossSectionLink) link).getLanesAndShoulders())
+            {
+                List<LaneBasedGtu> gtus = new ArrayList<>(lane.getGtuList().toList());
+                gtus.sort(Comparator.comparingDouble((g) -> g.getPosition(lane).si));
+                for (int i = 0; i < gtus.size(); i++)
+                {
+                    LaneBasedGtu gtu = gtus.get(i);
+                    double front = gtu.getPosition(lane, gtu.getFront()).si;
+                    LaneBasedGtu leader = null;
+                    double gap = Double.NaN;
+                    if (i < gtus.size() - 1)
+                    {
+                        leader = gtus.get(i + 1);
+                        gap = leader.getPosition(lane, leader.getRear()).si - front;
+                    }
+                    else
+                    {
+                        // first vehicle on a downstream lane
+                        for (Lane next : lane.nextLanes(gtu.getType()))
+                        {
+                            for (LaneBasedGtu candidate : next.getGtuList())
+                            {
+                                double g = lane.getLength().si - front + candidate.getPosition(next, candidate.getRear()).si;
+                                if (Double.isNaN(gap) || g < gap)
+                                {
+                                    gap = g;
+                                    leader = candidate;
+                                }
+                            }
+                        }
+                    }
+                    states.add(new GtuState(t, gtu.getId(), gtu.getType().getId(), link.getId(), lane.getId(),
+                            gtu.getPosition(lane).si, front, gtu.getPosition(lane, gtu.getRear()).si, gtu.getSpeed().si,
+                            gtu.getAcceleration().si, gtu.getLaneChangeDirection().toString(), gtu.getDeviation().si,
+                            gtu.getTurnIndicatorStatus().toString(), leader == null ? "" : leader.getId(),
+                            i > 0 ? gtus.get(i - 1).getId() : "", gap));
+                    if (leader != null && gap < 0.0)
+                    {
+                        overlaps.add(new String[] {gtu.getId(), leader.getId(), link.getId(), lane.getId(),
+                                String.format("%.3f", gap)});
+                    }
+                }
+            }
+        }
+        this.overlapHistory.addLast(states);
+        while (this.overlapHistory.size() > OVERLAP_HISTORY_S / this.trajectoryInterval.si + 1)
+        {
+            this.overlapHistory.removeFirst();
+        }
+        if (!overlaps.isEmpty())
+        {
+            this.overlappingPairs.merge((int) (t / AGGREGATION_PERIOD.si), overlaps.size(), Integer::sum);
+            if (this.firstOverlap == null)
+            {
+                String[] first = overlaps.get(0);
+                this.firstOverlap = new ArrayList<>();
+                this.firstOverlap.add(String.format("event,%.3f,%s,,%s,%s,,,,,,,,,%s,,%s", t, first[0], first[2], first[3],
+                        first[1], first[4]));
+                for (List<GtuState> snapshot : this.overlapHistory)
+                {
+                    for (GtuState state : snapshot)
+                    {
+                        if (state.gtuId().equals(first[0]) || state.gtuId().equals(first[1]))
+                        {
+                            this.firstOverlap.add((state.gtuId().equals(first[0]) ? "follower," : "leader,") + state.toCsv());
+                        }
+                    }
+                }
+            }
+        }
+        getSimulator().scheduleEventRel(this.trajectoryInterval, this::checkOverlaps);
+    }
+
+    /**
+     * State of a vehicle on a lane, for the overlap check.
+     * @param t simulation time [s]
+     * @param gtuId GTU id
+     * @param gtuType GTU type id
+     * @param linkId link id
+     * @param laneId lane id
+     * @param xRef position of the reference point on the lane [m]
+     * @param xFront position of the front on the lane [m]
+     * @param xRear position of the rear on the lane [m]
+     * @param v speed [m/s]
+     * @param a acceleration [m/s2]
+     * @param laneChange lane change direction
+     * @param deviation lateral deviation from the lane center [m]
+     * @param indicator turn indicator status
+     * @param leaderId id of the next vehicle downstream on this or the next lane, by position
+     * @param followerId id of the previous vehicle on this lane, by position
+     * @param netGap net gap to the leader [m]
+     */
+    private record GtuState(double t, String gtuId, String gtuType, String linkId, String laneId, double xRef, double xFront,
+            double xRear, double v, double a, String laneChange, double deviation, String indicator, String leaderId,
+            String followerId, double netGap)
+    {
+        /**
+         * Returns the state as CSV without the role.
+         * @return state as CSV without the role
+         */
+        String toCsv()
+        {
+            return String.format("%.3f,%s,%s,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%s,%.3f,%s,%s,%s,%.3f", this.t, this.gtuId,
+                    this.gtuType, this.linkId, this.laneId, this.xRef, this.xFront, this.xRear, this.v, this.a,
+                    this.laneChange, this.deviation, this.indicator, this.leaderId, this.followerId, this.netGap);
+        }
+    }
+
     @Override
     protected void onSimulationEnd()
     {
@@ -805,13 +938,25 @@ public class OnRampMergeStudy extends AbstractSimulationScript
             }
             try (BufferedWriter writer = Files.newBufferedWriter(folder.resolve(run + "_errors.csv")))
             {
-                writer.write("t[s],negativeInfiniteAcceleration[-]");
+                writer.write("t[s],negativeInfiniteAcceleration[-],overlappingPairs[-]");
                 writer.newLine();
                 int minutes = (int) Math.ceil(getSimulationTime().si / AGGREGATION_PERIOD.si);
                 for (int minute = 0; minute < minutes; minute++)
                 {
-                    writer.write(String.format("%.1f,%d", minute * AGGREGATION_PERIOD.si,
-                            this.negativeInfiniteAccelerations.getOrDefault(minute, 0)));
+                    writer.write(String.format("%.1f,%d,%d", minute * AGGREGATION_PERIOD.si,
+                            this.negativeInfiniteAccelerations.getOrDefault(minute, 0),
+                            this.overlappingPairs.getOrDefault(minute, 0)));
+                    writer.newLine();
+                }
+            }
+            try (BufferedWriter writer = Files.newBufferedWriter(folder.resolve(run + "_overlap.csv")))
+            {
+                writer.write("role,t[s],gtuId,gtuType,linkId,laneId,xRef[m],xFront[m],xRear[m],v[m/s],a[m/s2],laneChange,"
+                        + "deviation[m],indicator,leaderId,followerId,netGap[m]");
+                writer.newLine();
+                for (String row : this.firstOverlap == null ? new ArrayList<String>() : this.firstOverlap)
+                {
+                    writer.write(row);
                     writer.newLine();
                 }
             }
