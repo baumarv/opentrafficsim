@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -49,10 +50,14 @@ import org.opentrafficsim.core.network.Link;
 import org.opentrafficsim.core.network.LinkType;
 import org.opentrafficsim.core.network.Node;
 import org.opentrafficsim.core.gtu.GtuGenerator.GtuGeneratorPosition;
+import org.opentrafficsim.kpi.interfaces.LaneData;
 import org.opentrafficsim.kpi.sampling.SamplerData;
 import org.opentrafficsim.kpi.sampling.SpaceTimeRegion;
+import org.opentrafficsim.kpi.sampling.TrajectoryGroup;
+import org.opentrafficsim.kpi.sampling.data.ExtendedDataType;
 import org.opentrafficsim.kpi.sampling.data.ExtendedDataString;
 import org.opentrafficsim.kpi.sampling.filter.FilterDataGtuType;
+import org.opentrafficsim.kpi.sampling.filter.FilterDataType;
 import org.opentrafficsim.road.definitions.DefaultsRoadNl;
 import org.opentrafficsim.road.gtu.LaneBasedGtu;
 import org.opentrafficsim.road.gtu.LaneBookkeeping;
@@ -160,8 +165,10 @@ import picocli.CommandLine.Option;
  * <ul>
  * <li>{@code <run>_detectors.csv}: loop detectors per lane, 1-minute aggregation, 500 m upstream of the start of the
  * acceleration lane (B), at its start, at its end (C), 500 m downstream of its end, and on the ramp.</li>
- * <li>{@code <run>_trajectories.zip}: trajectories on the main line, the ramp lane next to it, the acceleration lane and the
- * motorway downstream including the shoulder (links A-B, F-B, B-C, C-D), with GTU type, length, leader and follower.</li>
+ * <li>{@code <run>_trajectories.zip}: trajectories from 500 m upstream of the start of the acceleration lane to 500 m
+ * downstream of its end, all lanes including the ramp lane next to the main line, the acceleration lane and the shoulder,
+ * with GTU type, length, leader and follower, sampled every {@code --trajectoryInterval}. The sampler records whole lanes;
+ * the area is selected when writing.</li>
  * <li>{@code <run>_queues.csv}: number of vehicles waiting at the main line and ramp origins, each minute.</li>
  * <li>{@code <run>_errors.csv}: number of negative infinite accelerations the model reported, each minute. These are counted
  * instead of logged; the plan bounds each of them to -100 m/s<sup>2</sup>, which shows in the trajectories. Also the number
@@ -393,6 +400,15 @@ public class OnRampMergeStudy extends AbstractSimulationScript
     /** Trajectory sampler. */
     private RoadSampler sampler;
 
+    /** Extended data types of the trajectories, in the order of the columns. */
+    private final Set<ExtendedDataType<?, ?, ?, ? super GtuDataRoad>> extendedDataTypes = new LinkedHashSet<>();
+
+    /** Filter data types of the trajectories, in the order of the columns. */
+    private final Set<FilterDataType<?, ? super GtuDataRoad>> filterDataTypes = new LinkedHashSet<>();
+
+    /** Range [start, end] of the trajectories written per lane; lanes not in the map are written whole. */
+    private final Map<Lane, Length[]> areaPerLane = new LinkedHashMap<>();
+
     /**
      * Constructor.
      */
@@ -594,14 +610,18 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         addDetectors("down", lanesCD, Length.ofSI(MEASUREMENT_MARGIN_M), detectorLength);
         addDetectors("ramp", lanesEF, Length.ofSI(RAMP_DETECTOR_M), detectorLength);
 
-        // trajectories on the links A-B, F-B, B-C and C-D, including the shoulder; the sampler records whole lanes, the area
-        // of interest from 500 m upstream of B to 500 m downstream of C is selected in the evaluation
+        // trajectories on the links A-B, F-B, B-C and C-D, including the shoulder; the sampler records whole lanes, and only
+        // the area from 500 m upstream of B to 500 m downstream of C is written (areaPerLane)
         if (this.output)
         {
-            this.sampler = RoadSampler.build(network).registerExtendedDataType(new LeaderId())
-                    .registerExtendedDataType(new FollowerId()).registerFilterDataType(new FilterDataGtuType())
-                    .registerFilterDataType(new FilterDataLength()).setFrequency(this.trajectoryInterval.reciprocal())
-                    .create();
+            this.extendedDataTypes.add(new LeaderId());
+            this.extendedDataTypes.add(new FollowerId());
+            this.filterDataTypes.add(new FilterDataGtuType());
+            this.filterDataTypes.add(new FilterDataLength());
+            RoadSampler.Factory factory = RoadSampler.build(network);
+            this.extendedDataTypes.forEach(factory::registerExtendedDataType);
+            this.filterDataTypes.forEach(factory::registerFilterDataType);
+            this.sampler = factory.setFrequency(this.trajectoryInterval.reciprocal()).create();
             for (List<Lane> lanes : List.of(lanesAB, lanesFB, lanesBC, lanesCDAndShoulder))
             {
                 for (Lane lane : lanes)
@@ -609,6 +629,15 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                     this.sampler.registerSpaceTimeRegion(new SpaceTimeRegion<>(new LaneDataRoad(lane), Length.ZERO,
                             lane.getLength(), Duration.ZERO, getSimulationTime()));
                 }
+            }
+            for (Lane lane : lanesAB)
+            {
+                this.areaPerLane.put(lane, new Length[] {Length.ofSI(ACCELERATION_LANE_START_M - MEASUREMENT_MARGIN_M),
+                        lane.getLength()});
+            }
+            for (Lane lane : lanesCDAndShoulder)
+            {
+                this.areaPerLane.put(lane, new Length[] {Length.ZERO, Length.ofSI(MEASUREMENT_MARGIN_M)});
             }
         }
 
@@ -924,6 +953,53 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         }
     }
 
+    /**
+     * Returns the trajectories within the area of interest: whole lanes of F-B and B-C, and the part of the lanes of A-B and
+     * C-D in {@code areaPerLane}. Samples within the area are taken unchanged; a trajectory that crosses the start or end of
+     * the area within a lane gets one point interpolated at that position, as {@code TrajectoryGroup.getTrajectoryGroup()}
+     * provides.
+     * @return trajectories within the area of interest
+     */
+    private SamplerData<GtuDataRoad> areaSamplerData()
+    {
+        AreaSamplerData area = new AreaSamplerData(this.extendedDataTypes, this.filterDataTypes);
+        SamplerData<GtuDataRoad> all = this.sampler.getSamplerData();
+        for (LaneData<?> laneData : all.getLanes())
+        {
+            TrajectoryGroup<GtuDataRoad> group = all.getTrajectoryGroup(laneData).orElseThrow();
+            Length[] range = this.areaPerLane.get(((LaneDataRoad) laneData).getLane());
+            area.put(laneData, range == null ? group : group.getTrajectoryGroup(range[0], range[1]));
+        }
+        return area;
+    }
+
+    /**
+     * Sampler data that can be filled with trajectory groups, to write only the area of interest.
+     */
+    static class AreaSamplerData extends SamplerData<GtuDataRoad>
+    {
+        /**
+         * Constructor.
+         * @param extendedDataTypes extended data types
+         * @param filterDataTypes filter data types
+         */
+        AreaSamplerData(final Set<ExtendedDataType<?, ?, ?, ? super GtuDataRoad>> extendedDataTypes,
+                final Set<FilterDataType<?, ? super GtuDataRoad>> filterDataTypes)
+        {
+            super(extendedDataTypes, filterDataTypes);
+        }
+
+        /**
+         * Stores a trajectory group for a lane.
+         * @param lane lane
+         * @param trajectoryGroup trajectory group
+         */
+        void put(final LaneData<?> lane, final TrajectoryGroup<GtuDataRoad> trajectoryGroup)
+        {
+            putTrajectoryGroup(lane, trajectoryGroup);
+        }
+    }
+
     @Override
     protected void onSimulationEnd()
     {
@@ -938,7 +1014,7 @@ public class OnRampMergeStudy extends AbstractSimulationScript
             Files.createDirectories(folder);
             CsvData.writeData(folder.resolve(run + "_detectors.csv").toString(),
                     folder.resolve(run + "_detectors.csv.header").toString(), LoopDetector.asTablePeriodicData(getNetwork()));
-            this.sampler.getSamplerData().writeToFile(folder.resolve(run + "_trajectories.zip").toString(),
+            areaSamplerData().writeToFile(folder.resolve(run + "_trajectories.zip").toString(),
                     SamplerData.Compression.ZIP);
             try (BufferedWriter writer = Files.newBufferedWriter(folder.resolve(run + "_queues.csv")))
             {
