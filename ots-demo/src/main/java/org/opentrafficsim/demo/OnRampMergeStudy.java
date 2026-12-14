@@ -115,7 +115,10 @@ import picocli.CommandLine.Option;
  * --synchronization=PASSIVE --cooperation=PASSIVE --gapAcceptance=INFORMED --relaxation=LMRS
  * </pre>
  *
- * Without such options the defaults of {@link LmrsFactory} apply. Boolean options that are {@code true} by default are switched
+ * Without such options the defaults of {@link LmrsFactory} apply, with one exception: the perception according to Fuller is
+ * off ({@code --fullerImplementation=NONE}) unless given otherwise. On the command line the default of {@link LmrsFactory} is
+ * {@code ATTENTION_MATRIX}, with estimation errors, anticipation and all drivers over-estimating distance and speed, while the
+ * field default and its documentation are {@code NONE}. Boolean options that are {@code true} by default are switched
  * off as {@code --option=false}; the negated form {@code --no-option} has no effect with {@link CliUtil}.
  * <p>
  * <b>Network</b><br>
@@ -230,6 +233,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
 
     /** Distance from the origin in which generated vehicles do not change lane, as in {@link RampMeteringDemo}. */
     static final Length NO_LANE_CHANGE_DISTANCE = Length.ofSI(300.0);
+
+    /** Option of LmrsFactory for the implementation of perception according to Fuller, NONE in this study by default. */
+    static final String FULLER_OPTION = "--fullerImplementation";
 
     /** Duration of the history of vehicle states stored for the first overlap [s]. */
     static final double OVERLAP_HISTORY_S = 10.0;
@@ -406,8 +412,16 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         Locale.setDefault(Locale.ROOT);
         OnRampMergeStudy study = new OnRampMergeStudy();
         CliUtil.changeOptionDefault(study, "simulationTime", "16200s");
+        // without perception according to Fuller unless given: the command line default of LmrsFactory is ATTENTION_MATRIX,
+        // while the field default and its documentation are NONE; CliUtil.changeOptionDefault() cannot change the default of
+        // an option of a mixin, so the option is added to the arguments
+        List<String> arguments = new ArrayList<>(Arrays.asList(args));
+        if (arguments.stream().noneMatch((arg) -> arg.startsWith(FULLER_OPTION)))
+        {
+            arguments.add(0, FULLER_OPTION + "=NONE");
+        }
         study.commandLine = new CommandLine(study);
-        CliUtil.execute(study.commandLine, args);
+        CliUtil.execute(study.commandLine, arguments.toArray(new String[0]));
         double[] time = arrayFromString(study.demandTimeString);
         double[] main = scale(arrayFromString(study.mainDemandString), study.demandFactor);
         double[] ramp = scale(arrayFromString(study.rampDemandString), study.demandFactor);
