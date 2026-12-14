@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 
 import org.djunits.unit.DurationUnit;
 import org.djunits.unit.FrequencyUnit;
@@ -34,6 +35,7 @@ import org.djutils.data.serialization.TextSerializationException;
 import org.djutils.draw.point.Point2d;
 import org.djutils.exceptions.Throw;
 import org.opentrafficsim.base.OtsRuntimeException;
+import org.opentrafficsim.base.logger.Logger;
 import org.opentrafficsim.base.parameters.ParameterTypes;
 import org.opentrafficsim.core.definitions.DefaultsNl;
 import org.opentrafficsim.core.dsol.OtsSimulatorInterface;
@@ -60,9 +62,7 @@ import org.opentrafficsim.road.gtu.strategical.LaneBasedStrategicalRoutePlannerF
 import org.opentrafficsim.road.gtu.tactical.lmrs.Lmrs;
 import org.opentrafficsim.road.gtu.tactical.lmrs.LmrsFactory;
 import org.opentrafficsim.road.gtu.tactical.util.lmrs.Synchronization;
-import org.opentrafficsim.road.network.CrossSectionLink;
 import org.opentrafficsim.road.network.Lane;
-import org.opentrafficsim.road.network.LaneGeometryUtil;
 import org.opentrafficsim.road.network.LaneKeepingPolicy;
 import org.opentrafficsim.road.network.LanePosition;
 import org.opentrafficsim.road.network.LaneType;
@@ -85,6 +85,13 @@ import org.opentrafficsim.road.od.OdMatrix;
 import org.opentrafficsim.road.od.OdOptions;
 import org.opentrafficsim.swing.script.AbstractSimulationScript;
 
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.filter.Filter;
+import ch.qos.logback.core.spi.FilterReply;
 import nl.tudelft.simulation.jstats.distributions.DistContinuous;
 import nl.tudelft.simulation.jstats.distributions.DistEmpiricalInterpolated;
 import nl.tudelft.simulation.jstats.distributions.empirical.InterpolatedEmpiricalDistribution;
@@ -111,13 +118,12 @@ import picocli.CommandLine.Option;
  * F, but continues on a separate link up to node B, where no lane change is possible. The acceleration lane B-C starts
  * {@value #ACCELERATION_LANE_START_M} m downstream of the main line origin and is {@value #ACCELERATION_LANE_LENGTH_M} m long;
  * it is separated from the main line by a block stripe that may only be crossed to the left. Position B and the length L of
- * B-C are the reference of the relative merge position x/L. The acceleration lane continues in a taper C-T of length
- * {@code --taperLength}: a regular lane that narrows to zero width and may be left to the left until its end, such that a
- * merge in the taper has x/L &gt; 1; with {@code --taperLength=0m} the acceleration lane ends at C. From T to the end of the
- * network there is a shoulder along the main line that no vehicle can use, as in {@link RampMeteringDemo} and
- * {@code ShortMerge}. A drivable shoulder is not offered: the legal route graph of the network contains no shoulders, but an
- * edge from the lane before a drivable shoulder to it, after which the route incentive gives no desire to leave the
- * acceleration lane. The motorway continues {@value #DOWNSTREAM_LENGTH_M} m downstream of C.
+ * B-C are the reference of the relative merge position x/L. The acceleration lane ends at C. From C to the end of the network
+ * there is a shoulder along the main line that no vehicle can use, as in {@link RampMeteringDemo} and {@code ShortMerge}. A
+ * drivable shoulder is not offered: the legal route graph of the network contains no shoulders, but an edge from the lane
+ * before a drivable shoulder to it, after which the route incentive gives no desire to leave the acceleration lane. Neither
+ * is a taper that narrows to zero width: a vehicle on it moves onto the edge of the adjacent lane, where followers perceive
+ * it at a negative distance. The motorway continues {@value #DOWNSTREAM_LENGTH_M} m downstream of C.
  * <p>
  * Speed limits are 120 km/h and 70 km/h on the ramp. The truck speed limit of 80 km/h is not a GTU type speed limit on the
  * lanes, but is part of the truck desired speed distribution (see below). This is deliberate: with a GTU type speed limit,
@@ -145,11 +151,13 @@ import picocli.CommandLine.Option;
  * <b>Output</b> (option {@code --output}, in the folder of option {@code --outputFolder})<br>
  * <ul>
  * <li>{@code <run>_detectors.csv}: loop detectors per lane, 1-minute aggregation, 500 m upstream of the start of the
- * acceleration lane (B), at its start, at its end (C, including the taper), 500 m downstream of its end, and on the ramp.</li>
+ * acceleration lane (B), at its start, at its end (C), 500 m downstream of its end, and on the ramp.</li>
  * <li>{@code <run>_trajectories.zip}: trajectories from 500 m upstream of the start of the acceleration lane to 500 m
  * downstream of its end, all lanes including the acceleration lane and the shoulder, with GTU type, length, leader and
  * follower.</li>
  * <li>{@code <run>_queues.csv}: number of vehicles waiting at the main line and ramp origins, each minute.</li>
+ * <li>{@code <run>_errors.csv}: number of negative infinite accelerations the model reported, each minute. These are counted
+ * instead of logged; the plan bounds each of them to -100 m/s<sup>2</sup>, which shows in the trajectories.</li>
  * <li>{@code <run>_run.json}: commit, seed, time of the run and all options with their values.</li>
  * </ul>
  * Here {@code <run>} is the value of option {@code --scenario} followed by the seed.
@@ -300,11 +308,6 @@ public class OnRampMergeStudy extends AbstractSimulationScript
             defaultValue = "1.25")
     private double demandFactor;
 
-    /** Length of the taper after the acceleration lane. */
-    @Option(names = "--taperLength", description = "Length of the taper after the acceleration lane, 0 for none.",
-            defaultValue = "60m")
-    private Length taperLength;
-
     /** Truck desired speed distribution. */
     @Option(names = "--truckDesiredSpeed",
             description = "Truck desired speed distribution (Weyland, 2023): LIMIT100_CLASS1_MODIFIED or LIMIT80_CLASS1.",
@@ -356,6 +359,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
     /** Link of the ramp origin. */
     private String rampOriginLinkId;
 
+    /** Number of negative infinite accelerations reported by the model, per minute of simulation time. */
+    private final Map<Integer, Integer> negativeInfiniteAccelerations = new TreeMap<>();
+
     /** Queue rows: time [s], main line queue [veh], ramp queue [veh]. */
     private final List<double[]> queues = new ArrayList<>();
 
@@ -392,6 +398,8 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         study.mainTruckDemand = demand(main, truckFraction, true);
         study.rampCarDemand = demand(ramp, truckFraction, false);
         study.rampTruckDemand = demand(ramp, truckFraction, true);
+        // count the error message on negative infinite accelerations instead of writing each to the log
+        study.filterNegativeInfiniteAccelerations();
         try
         {
             study.start();
@@ -457,9 +465,6 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                 "Truck fraction should be in the range [0..1].");
         Throw.when(this.trajectoryInterval.si <= 0.0, IllegalArgumentException.class,
                 "Trajectory interval should be positive.");
-        Throw.when(this.taperLength.si < 0.0, IllegalArgumentException.class, "Taper length should not be negative.");
-        Throw.when(this.taperLength.si >= MEASUREMENT_MARGIN_M, IllegalArgumentException.class,
-                "Taper length should be less than %s m.", MEASUREMENT_MARGIN_M);
     }
 
     /**
@@ -542,33 +547,14 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit)
                 .addLanes(stripes, DefaultsRoadNl.DASHED, DefaultsRoadNl.BLOCK).getLanes();
         stripes.get(2).addPermeability(DefaultsNl.VEHICLE, LateralDirectionality.LEFT);
-        // taper C-T: a regular lane next to the main line, narrowing to zero width, which may be left to the left
-        List<Lane> lanesEnd = new ArrayList<>();
-        Node nodeT = nodeC;
-        if (this.taperLength.si > 0.0)
-        {
-            nodeT = new Node(network, "T", new Point2d(accelerationLaneEnd + this.taperLength.si, 0.0), Direction.ZERO);
-            List<Stripe> taperStripes = new ArrayList<>();
-            LaneFactory taperFactory = new LaneFactory(network, nodeC, nodeT, freeway, sim, policy)
-                    .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(taperStripes, DefaultsRoadNl.DASHED);
-            taperStripes.get(2).addPermeability(DefaultsNl.VEHICLE, LateralDirectionality.LEFT);
-            lanesEnd.addAll(taperFactory.getLanes());
-            CrossSectionLink taperLink = lanesEnd.get(0).getLink();
-            lanesEnd.add(LaneGeometryUtil.createStraightLane(taperLink, "Lane 3", rampOffset, LANE_WIDTH.neg(), LANE_WIDTH,
-                    Length.ZERO, freewayLane, speedLimit));
-        }
-        // after the end of the acceleration lane and the taper, a shoulder along the main line up to D that no vehicle can use,
-        // as in RampMeteringDemo and ShortMerge
+        // after the end of the acceleration lane, a shoulder along the main line up to D that no vehicle can use, as in
+        // RampMeteringDemo and ShortMerge; the acceleration lane ends at C
         LaneType shoulderType = new LaneType("SHOULDER");
-        List<Lane> lanesAfterMerge = new LaneFactory(network, nodeT, nodeG, freeway, sim, policy)
+        List<Lane> lanesAfterMerge = new LaneFactory(network, nodeC, nodeG, freeway, sim, policy)
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED)
                 .addShoulder(LANE_WIDTH, LateralDirectionality.RIGHT, shoulderType).getLanes();
         // the shoulder is sampled, such that a vehicle on it would show in the trajectories
-        List<Lane> lanesAfterMergeAndShoulder = new ArrayList<>(lanesAfterMerge.get(0).getLink().getLanesAndShoulders());
-        // detectors at the end of the acceleration lane, i.e. at the start of the taper, or at the start of T-G
-        List<Lane> lanesEndDetectors = lanesEnd.isEmpty() ? lanesAfterMerge : lanesEnd;
-        List<Lane> lanesAreaEnd = new ArrayList<>(lanesEnd);
-        lanesAreaEnd.addAll(lanesAfterMergeAndShoulder);
+        List<Lane> lanesAreaEnd = new ArrayList<>(lanesAfterMerge.get(0).getLink().getLanesAndShoulders());
         List<Lane> lanesGD = new LaneFactory(network, nodeG, nodeD, freeway, sim, policy)
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED)
                 .addShoulder(LANE_WIDTH, LateralDirectionality.RIGHT, shoulderType).getLanes();
@@ -579,12 +565,12 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         Length detectorLength = Length.ZERO;
         addDetectors("up", lanesA2B, Length.ZERO, detectorLength);
         addDetectors("start", lanesBC, Length.ZERO, detectorLength);
-        addDetectors("end", lanesEndDetectors, Length.ZERO, detectorLength);
+        addDetectors("end", lanesAfterMerge, Length.ZERO, detectorLength);
         addDetectors("down", lanesGD, Length.ZERO, detectorLength);
         addDetectors("ramp", lanesEF, Length.ofSI(RAMP_DETECTOR_M), detectorLength);
 
         // trajectories, from 500 m upstream of the acceleration lane to 500 m downstream of it, including the ramp lane
-        // next to the main line, the taper and the shoulder
+        // next to the main line and the shoulder
         if (this.output)
         {
             this.sampler = RoadSampler.build(network).registerExtendedDataType(new LeaderId())
@@ -817,6 +803,18 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                     writer.newLine();
                 }
             }
+            try (BufferedWriter writer = Files.newBufferedWriter(folder.resolve(run + "_errors.csv")))
+            {
+                writer.write("t[s],negativeInfiniteAcceleration[-]");
+                writer.newLine();
+                int minutes = (int) Math.ceil(getSimulationTime().si / AGGREGATION_PERIOD.si);
+                for (int minute = 0; minute < minutes; minute++)
+                {
+                    writer.write(String.format("%.1f,%d", minute * AGGREGATION_PERIOD.si,
+                            this.negativeInfiniteAccelerations.getOrDefault(minute, 0)));
+                    writer.newLine();
+                }
+            }
             Files.writeString(folder.resolve(run + "_run.json"), runJson(), StandardCharsets.UTF_8);
         }
         catch (IOException | TextSerializationException exception)
@@ -978,6 +976,57 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         public double getProbabilityDensity(final double x)
         {
             return this.distribution.getProbabilityDensity(x / this.factor) / this.factor;
+        }
+    }
+
+    /**
+     * Log filter that counts the error message of {@code SimpleOperationalPlan} on a negative infinite acceleration per minute
+     * of simulation time, and drops it from the log. All other messages pass.
+     */
+    class NegativeInfiniteAccelerationFilter extends Filter<ILoggingEvent>
+    {
+        /** Message of {@code SimpleOperationalPlan.checkAcceleration()}. */
+        static final String MESSAGE = "Model has calculated a negative infinite or negative max value acceleration.";
+
+        /** Last event counted, such that an event that passes several appenders is counted once. */
+        private ILoggingEvent lastEvent;
+
+        @Override
+        public FilterReply decide(final ILoggingEvent event)
+        {
+            if (!MESSAGE.equals(event.getMessage()))
+            {
+                return FilterReply.NEUTRAL;
+            }
+            if (event != this.lastEvent)
+            {
+                this.lastEvent = event;
+                int minute =
+                        getSimulator() == null ? 0 : (int) (getSimulator().getSimulatorTime().si / AGGREGATION_PERIOD.si);
+                OnRampMergeStudy.this.negativeInfiniteAccelerations.merge(minute, 1, Integer::sum);
+            }
+            return FilterReply.DENY;
+        }
+    }
+
+    /**
+     * Adds the filter on negative infinite accelerations to all appenders of the log.
+     */
+    private void filterNegativeInfiniteAccelerations()
+    {
+        Logger.ots(); // assures the appenders of the OTS logger exist
+        if (LoggerFactory.getILoggerFactory() instanceof LoggerContext context)
+        {
+            NegativeInfiniteAccelerationFilter filter = new NegativeInfiniteAccelerationFilter();
+            filter.start();
+            for (ch.qos.logback.classic.Logger logger : context.getLoggerList())
+            {
+                Iterator<Appender<ILoggingEvent>> appenders = logger.iteratorForAppenders();
+                while (appenders.hasNext())
+                {
+                    appenders.next().addFilter(filter);
+                }
+            }
         }
     }
 
