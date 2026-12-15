@@ -134,11 +134,14 @@ import picocli.CommandLine.Option;
  * {@value #ACCELERATION_LANE_START_M} m downstream of the main line origin and is {@value #ACCELERATION_LANE_LENGTH_M} m long;
  * it is separated from the main line by a block stripe that may only be crossed to the left. Position B and the length L of
  * B-C are the reference of the relative merge position x/L. The acceleration lane ends at C. From C to the end of the network
- * there is a shoulder along the main line that no vehicle can use, as in {@link RampMeteringDemo} and {@code ShortMerge}. A
- * drivable shoulder is not offered: the legal route graph of the network contains no shoulders, but an edge from the lane
- * before a drivable shoulder to it, after which the route incentive gives no desire to leave the acceleration lane. Neither
- * is a taper that narrows to zero width: a vehicle on it moves onto the edge of the adjacent lane, where followers perceive
- * it at a negative distance. The motorway continues {@value #DOWNSTREAM_LENGTH_M} m downstream of C.
+ * there is a shoulder along the main line, as in {@code ShortMerge}: its lane type is compatible with no GTU type, so it is
+ * not part of the legal route graph and the route leads off the acceleration lane before C; but it is physically connected
+ * to the end of the acceleration lane, and on a free way a vehicle that has not merged by C moves onto it
+ * ({@code DeadEndUtil}) and merges from there, i.e. with x/L &gt; 1. The shoulder is not given a compatible lane type: the
+ * legal route graph contains no shoulders, but would then get an edge from the acceleration lane to it, after which the
+ * route incentive gives no desire to leave the acceleration lane. Neither is there a taper that narrows to zero width: a
+ * vehicle on it moves onto the edge of the adjacent lane, where followers perceive it at a negative distance. The motorway
+ * continues {@value #DOWNSTREAM_LENGTH_M} m downstream of C.
  * <p>
  * Speed limits are 120 km/h and 70 km/h on the ramp. The truck speed limit of 80 km/h is not a GTU type speed limit on the
  * lanes, but is part of the truck desired speed distribution (see below). This is deliberate: with a GTU type speed limit,
@@ -599,8 +602,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit)
                 .addLanes(stripes, DefaultsRoadNl.DASHED, DefaultsRoadNl.BLOCK).getLanes();
         stripes.get(2).addPermeability(DefaultsNl.VEHICLE, LateralDirectionality.LEFT);
-        // after the end of the acceleration lane, a shoulder along the main line up to D that no vehicle can use, as in
-        // RampMeteringDemo and ShortMerge; the acceleration lane ends at C
+        // after the end of the acceleration lane, a shoulder along the main line up to D, as in ShortMerge: no GTU type is
+        // compatible with it, so it is not in the legal route graph, but it is physically connected to the end of the
+        // acceleration lane at C
         LaneType shoulderType = new LaneType("SHOULDER");
         List<Lane> lanesCD = new LaneFactory(network, nodeC, nodeD, freeway, sim, policy)
                 .leftToRight(1.0, LANE_WIDTH, freewayLane, speedLimit).addLanes(DefaultsRoadNl.DASHED)
