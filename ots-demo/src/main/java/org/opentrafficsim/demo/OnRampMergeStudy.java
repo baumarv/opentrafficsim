@@ -37,6 +37,7 @@ import org.djutils.cli.CliUtil;
 import org.djutils.data.csv.CsvData;
 import org.djutils.data.serialization.TextSerializationException;
 import org.djutils.draw.point.Point2d;
+import org.djutils.event.Event;
 import org.djutils.exceptions.Throw;
 import org.opentrafficsim.base.OtsRuntimeException;
 import org.opentrafficsim.base.logger.Logger;
@@ -63,6 +64,7 @@ import org.opentrafficsim.road.gtu.LaneBasedGtu;
 import org.opentrafficsim.road.gtu.LaneBookkeeping;
 import org.opentrafficsim.road.gtu.generator.GeneratorPositions.LaneBias;
 import org.opentrafficsim.road.gtu.generator.GeneratorPositions.LaneBiases;
+import org.opentrafficsim.road.gtu.generator.LaneBasedGtuGenerator;
 import org.opentrafficsim.road.gtu.generator.characteristics.DefaultLaneBasedGtuCharacteristicsGeneratorOd;
 import org.opentrafficsim.road.gtu.perception.RelativeLane;
 import org.opentrafficsim.road.gtu.perception.categories.neighbors.NeighborsPerception;
@@ -170,6 +172,10 @@ import picocli.CommandLine.Option;
  * with GTU type, length, leader and follower, sampled every {@code --trajectoryInterval}. The sampler records whole lanes;
  * the area is selected when writing.</li>
  * <li>{@code <run>_queues.csv}: number of vehicles waiting at the main line and ramp origins, each minute.</li>
+ * <li>{@code <run>_desiredSpeeds.csv}: per generated vehicle its GTU type, the time and link where it was generated,
+ * {@code fSpeed} and the desired speed v0 = 120 km/h * {@code fSpeed} on the motorway, and its maximum speed. Read when the
+ * generator reports the vehicle; this draws nothing and schedules nothing, so the run is the same with or without it.
+ * Vehicles that are still waiting at an origin at the end of the run are not listed.</li>
  * <li>{@code <run>_errors.csv}: number of negative infinite accelerations the model reported, each minute. These are counted
  * instead of logged; the plan bounds each of them to -100 m/s<sup>2</sup>, which shows in the trajectories. Also the number
  * of vehicle pairs found overlapping (net gap below zero on a lane) in the checks on the grid of the trajectories.</li>
@@ -393,6 +399,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
 
     /** Output rows of the first overlap, {@code null} as long as there is none. */
     private List<String> firstOverlap;
+
+    /** Rows of the desired speed output, one per generated vehicle. */
+    private final List<String> desiredSpeeds = new ArrayList<>();
 
     /** Queue rows: time [s], main line queue [veh], ramp queue [veh]. */
     private final List<double[]> queues = new ArrayList<>();
@@ -675,6 +684,11 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         // queues at the origins, each minute, and overlapping vehicles, on the grid of the trajectories
         if (this.output)
         {
+            // desired speed of each generated vehicle, read when the generator reports it
+            for (GeneratorObjects generatorObjects : this.generators.values())
+            {
+                generatorObjects.generator().addListener(this::recordDesiredSpeed, LaneBasedGtuGenerator.GTU_GENERATED_EVENT);
+            }
             sim.scheduleEventRel(AGGREGATION_PERIOD, this::measureQueues);
             sim.scheduleEventRel(this.trajectoryInterval, this::checkOverlaps);
         }
@@ -805,6 +819,20 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         {
             this.lmrsFactory.addParameter(ParameterTypes.B, this.b);
         }
+    }
+
+    /**
+     * Stores the GTU type, the time and link of generation, {@code fSpeed}, the desired speed on the motorway and the maximum
+     * speed of a generated vehicle. Only reads the vehicle.
+     * @param event event of the generator, with the generated vehicle as content
+     */
+    private void recordDesiredSpeed(final Event event)
+    {
+        LaneBasedGtu gtu = (LaneBasedGtu) event.getContent();
+        double fSpeed = gtu.getParameters().getOptionalParameter(ParameterTypes.FSPEED).orElse(Double.NaN);
+        this.desiredSpeeds.add(String.format("%s,%s,%.3f,%s,%.6f,%.3f,%.3f", gtu.getId(), gtu.getType().getId(),
+                getSimulator().getSimulatorTime().si, gtu.getPosition().lane().getLink().getId(), fSpeed,
+                fSpeed * SPEED_LIMIT.getInUnit(SpeedUnit.KM_PER_HOUR), gtu.getMaximumSpeed().getInUnit(SpeedUnit.KM_PER_HOUR)));
     }
 
     /**
@@ -1023,6 +1051,16 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                 for (double[] row : this.queues)
                 {
                     writer.write(String.format("%.1f,%d,%d", row[0], (int) row[1], (int) row[2]));
+                    writer.newLine();
+                }
+            }
+            try (BufferedWriter writer = Files.newBufferedWriter(folder.resolve(run + "_desiredSpeeds.csv")))
+            {
+                writer.write("gtuId,gtuType,t[s],linkId,fSpeed[-],v0[km/h],vMax[km/h]");
+                writer.newLine();
+                for (String row : this.desiredSpeeds)
+                {
+                    writer.write(row);
                     writer.newLine();
                 }
             }
