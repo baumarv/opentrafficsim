@@ -72,6 +72,7 @@ import org.opentrafficsim.road.gtu.perception.structure.LaneStructure.Reachabili
 import org.opentrafficsim.road.gtu.strategical.LaneBasedStrategicalRoutePlannerFactory;
 import org.opentrafficsim.road.gtu.tactical.lmrs.Lmrs;
 import org.opentrafficsim.road.gtu.tactical.lmrs.LmrsFactory;
+import org.opentrafficsim.road.gtu.tactical.util.lmrs.LmrsParameters;
 import org.opentrafficsim.road.gtu.tactical.util.lmrs.Synchronization;
 import org.opentrafficsim.road.network.CrossSectionLink;
 import org.opentrafficsim.road.network.Lane;
@@ -156,11 +157,18 @@ import picocli.CommandLine.Option;
  * <p>
  * <b>Desired speed</b><br>
  * Desired speeds are drawn from desired speed distributions of Weyland (2023), which include compliance with the speed limit:
- * passenger cars for a speed limit of 120 km/h at low density ({@code carsLimit120_DensityLow}), and trucks according to
- * option {@code --truckDesiredSpeed}, by default the uniform distribution that Weyland assigns trucks under a displayed speed
- * limit of 120 km/h ({@link TruckDesiredSpeed}). Since the desired speed in OTS is the speed limit times a factor,
- * {@code fSpeed} = v / 120 km/h for the drawn desired speed v of cars and trucks. The maximum vehicle speed is set above the
- * upper bound of each distribution, such that no desired speed is truncated by the vehicle.
+ * passenger cars according to option {@code --carDesiredSpeed}, by default the distribution for a speed limit of 140 km/h at
+ * low density ({@code carsLimit140_DensityLow}, 80 to 200 km/h, {@link CarDesiredSpeed}), and trucks according to option
+ * {@code --truckDesiredSpeed}, by default the uniform distribution that Weyland assigns trucks under a displayed speed limit of
+ * 120 km/h ({@link TruckDesiredSpeed}). Since the desired speed in OTS is the speed limit times a factor, {@code fSpeed} = v /
+ * 120 km/h for the drawn desired speed v of cars and trucks. The maximum vehicle speed is set above the upper bound of each
+ * distribution, such that no desired speed is truncated by the vehicle.
+ * <p>
+ * <b>Speed gain</b><br>
+ * The speed difference at which the speed incentive gives full lane change desire, {@code vGain}, is 15 km/h for cars and
+ * 30 km/h for trucks (options {@code --vGainCar} and {@code --vGainTruck}) instead of the LMRS default of 69.6 km/h. With the
+ * default, a car following a truck at 85 km/h with a desired speed of 130 km/h has a speed incentive of only about 0.65, and
+ * cars hardly overtake trucks; the free-flow speeds of the main line then stay far below the desired speeds.
  * <p>
  * Weyland, C. M. L. (2023). <i>Microscopic traffic flow simulation of motorways with variable speed limit control</i>.
  * Dissertation, Karlsruhe Institute of Technology.
@@ -259,10 +267,17 @@ public class OnRampMergeStudy extends AbstractSimulationScript
     /** Aggregation period of the detectors and of the queue output. */
     static final Duration AGGREGATION_PERIOD = Duration.ofSI(60.0);
 
+    /** Car desired speeds of the distribution {@code carsLimit140_DensityLow} (Weyland, 2023) [km/h]. */
+    static final double[] CAR_LIMIT140_LOW_KMH = {80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200};
+
+    /** Cumulative probabilities of the car desired speeds {@code carsLimit140_DensityLow} [-]. */
+    static final double[] CAR_LIMIT140_LOW_CDF =
+            {0.0, 0.036, 0.083, 0.156, 0.294, 0.448, 0.593, 0.721, 0.824, 0.893, 0.939, 0.959, 1.0};
+
     /** Car desired speeds of the distribution {@code carsLimit120_DensityLow} (Weyland, 2023) [km/h]. */
     static final double[] CAR_DESIRED_SPEED_KMH = {70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200};
 
-    /** Cumulative probabilities of the car desired speeds [-]. */
+    /** Cumulative probabilities of the car desired speeds {@code carsLimit120_DensityLow} [-]. */
     static final double[] CAR_DESIRED_SPEED_CDF =
             {0.00, 0.012, 0.036, 0.083, 0.168, 0.322, 0.519, 0.691, 0.819, 0.903, 0.945, 0.963, 0.975, 1.0};
 
@@ -339,6 +354,22 @@ public class OnRampMergeStudy extends AbstractSimulationScript
             description = "Factor applied to main line and ramp demand; the default brings the peak just above capacity.",
             defaultValue = "1.25")
     private double demandFactor;
+
+    /** Car desired speed distribution. */
+    @Option(names = "--carDesiredSpeed",
+            description = "Car desired speed distribution (Weyland, 2023): LIMIT140_LOW or LIMIT120_LOW.",
+            defaultValue = "LIMIT140_LOW")
+    private CarDesiredSpeed carDesiredSpeed;
+
+    /** Speed gain of cars. */
+    @Option(names = "--vGainCar", description = "Speed difference of full speed lane change desire (vGain) of cars.",
+            defaultValue = "15km/h")
+    private Speed vGainCar;
+
+    /** Speed gain of trucks. */
+    @Option(names = "--vGainTruck", description = "Speed difference of full speed lane change desire (vGain) of trucks.",
+            defaultValue = "30km/h")
+    private Speed vGainTruck;
 
     /** Truck desired speed distribution. */
     @Option(names = "--truckDesiredSpeed",
@@ -658,6 +689,7 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         StreamInterface stream = sim.getModel().getStream("generation");
         this.lmrsFactory.setStream(stream);
         addDesiredSpeed(car, truck, stream);
+        addSpeedGain(car, truck);
         addSensitivityParameters();
 
         // demand
@@ -731,19 +763,59 @@ public class OnRampMergeStudy extends AbstractSimulationScript
     {
         double limit = SPEED_LIMIT.getInUnit(SpeedUnit.KM_PER_HOUR);
         this.lmrsFactory.addParameter(car, ParameterTypes.FSPEED,
-                new ScaledDistribution(carDesiredSpeed(stream), 1.0 / limit));
+                new ScaledDistribution(this.carDesiredSpeed.distribution(stream), 1.0 / limit));
         this.lmrsFactory.addParameter(truck, ParameterTypes.FSPEED,
                 new ScaledDistribution(this.truckDesiredSpeed.distribution(stream), 1.0 / limit));
     }
 
     /**
-     * Returns the car desired speed distribution {@code carsLimit120_DensityLow} (Weyland, 2023).
-     * @param stream random number stream
-     * @return car desired speed distribution, values in km/h
+     * Sets the speed gain {@code vGain} of cars and trucks through the parameter factory of the LMRS.
+     * @param car car GTU type
+     * @param truck truck GTU type
      */
-    static DistContinuous carDesiredSpeed(final StreamInterface stream)
+    private void addSpeedGain(final GtuType car, final GtuType truck)
     {
-        return empirical(stream, CAR_DESIRED_SPEED_KMH, CAR_DESIRED_SPEED_CDF);
+        this.lmrsFactory.addParameter(car, LmrsParameters.VGAIN, this.vGainCar);
+        this.lmrsFactory.addParameter(truck, LmrsParameters.VGAIN, this.vGainTruck);
+    }
+
+    /**
+     * Car desired speed distributions (Weyland, 2023), at low density.
+     */
+    enum CarDesiredSpeed
+    {
+        /** {@code carsLimit140_DensityLow}: estimated distribution for a speed limit of 140 km/h, 80 to 200 km/h. */
+        LIMIT140_LOW(CAR_LIMIT140_LOW_KMH, CAR_LIMIT140_LOW_CDF),
+
+        /** {@code carsLimit120_DensityLow}: estimated distribution for a speed limit of 120 km/h, 70 to 200 km/h. */
+        LIMIT120_LOW(CAR_DESIRED_SPEED_KMH, CAR_DESIRED_SPEED_CDF);
+
+        /** Desired speeds [km/h]. */
+        private final double[] speedsKmh;
+
+        /** Cumulative probabilities [-]. */
+        private final double[] cumulativeProbabilities;
+
+        /**
+         * Constructor.
+         * @param speedsKmh desired speeds [km/h]
+         * @param cumulativeProbabilities cumulative probabilities [-]
+         */
+        CarDesiredSpeed(final double[] speedsKmh, final double[] cumulativeProbabilities)
+        {
+            this.speedsKmh = speedsKmh;
+            this.cumulativeProbabilities = cumulativeProbabilities;
+        }
+
+        /**
+         * Returns the distribution.
+         * @param stream random number stream
+         * @return distribution, values in km/h
+         */
+        DistContinuous distribution(final StreamInterface stream)
+        {
+            return empirical(stream, this.speedsKmh, this.cumulativeProbabilities);
+        }
     }
 
     /**
