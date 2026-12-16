@@ -117,13 +117,15 @@ import picocli.CommandLine.Option;
 /**
  * Simulation study of merging at a motorway on-ramp with an acceleration lane. The script runs without animation (option
  * {@code --autorun}) and selects every model variant through command line options. The tactical model is the LMRS of
- * {@link LmrsFactory}, mixed in such that all of its options are available, e.g.
+ * {@link LmrsFactory}, mixed in such that all of its options are available. The model variants of the study, V0, V1 and V2,
+ * are defined at the top of this class ({@link Variant}) and selected with option {@code --variant}, e.g.
  *
  * <pre>
- * --synchronization=PASSIVE --cooperation=PASSIVE --gapAcceptance=INFORMED --relaxation=LMRS
+ * --variant=V0 --scenario=V0 --seed=1
  * </pre>
  *
- * Without such options the defaults of {@link LmrsFactory} apply, with one exception: the perception according to Fuller is
+ * which equals giving the options of the variant one by one,
+ * {@code --synchronization=PASSIVE --cooperation=PASSIVE --gapAcceptance=INFORMED --relaxation=LMRS}. Without such options the defaults of {@link LmrsFactory} apply, with one exception: the perception according to Fuller is
  * off ({@code --fullerImplementation=NONE}) unless given otherwise. On the command line the default of {@link LmrsFactory} is
  * {@code ATTENTION_MATRIX}, with estimation errors, anticipation and all drivers over-estimating distance and speed, while the
  * field default and its documentation are {@code NONE}. Boolean options that are {@code true} by default are switched
@@ -204,6 +206,50 @@ import picocli.CommandLine.Option;
 public class OnRampMergeStudy extends AbstractSimulationScript
 {
 
+    /**
+     * The model variants of the study, each a set of {@link LmrsFactory} options. Option {@code --variant=<V>} adds the options
+     * of variant V to the command line, except those given explicitly, which keep their value; without {@code --variant} only
+     * the explicit options and the defaults of {@link LmrsFactory} apply. Option {@code --scenario} only names the output and
+     * selects nothing. The run lists of the study give the options of each variant explicitly, which is the same.
+     */
+    enum Variant
+    {
+        /** V0: synchronization and cooperation passive, gap acceptance INFORMED, lane change relaxation of the LMRS. */
+        V0("--synchronization=PASSIVE", "--cooperation=PASSIVE", "--gapAcceptance=INFORMED", "--relaxation=LMRS"),
+
+        /** V1: synchronization and cooperation passive, gap acceptance RELAXED, dynamic lane change relaxation. */
+        V1("--synchronization=PASSIVE", "--cooperation=PASSIVE", "--gapAcceptance=RELAXED", "--relaxation=DYNAMIC"),
+
+        /**
+         * V2: synchronization ALIGN_GAP_MOVING, cooperation PASSIVE_MOVING, gap acceptance RELAXED, dynamic lane change
+         * relaxation; these are the defaults of {@link LmrsFactory}, stated here so that the variant stays the same if they
+         * change.
+         */
+        V2("--synchronization=ALIGN_GAP_MOVING", "--cooperation=PASSIVE_MOVING", "--gapAcceptance=RELAXED",
+                "--relaxation=DYNAMIC");
+
+        /** Command line options of the variant, each as {@code --name=value}. */
+        private final List<String> options;
+
+        /**
+         * Constructor.
+         * @param options command line options of the variant, each as {@code --name=value}
+         */
+        Variant(final String... options)
+        {
+            this.options = List.of(options);
+        }
+
+        /**
+         * Returns the command line options of the variant.
+         * @return command line options, each as {@code --name=value}
+         */
+        List<String> options()
+        {
+            return this.options;
+        }
+    }
+
     /** Position of the start of the acceleration lane (node B) from the main line origin, reference of x/L [m]. */
     static final double ACCELERATION_LANE_START_M = 3000.0;
 
@@ -260,6 +306,9 @@ public class OnRampMergeStudy extends AbstractSimulationScript
 
     /** Option of LmrsFactory for the implementation of perception according to Fuller, NONE in this study by default. */
     static final String FULLER_OPTION = "--fullerImplementation";
+
+    /** Name of the option that selects a model variant. */
+    static final String VARIANT_OPTION = "--variant";
 
     /** Duration of the history of vehicle states stored for the first overlap [s]. */
     static final double OVERLAP_HISTORY_S = 10.0;
@@ -322,6 +371,11 @@ public class OnRampMergeStudy extends AbstractSimulationScript
     /** Output folder. */
     @Option(names = "--outputFolder", description = "Output folder.", defaultValue = ".")
     private String outputFolder;
+
+    /** Model variant whose options are added to the command line, none if not given ({@link Variant}). */
+    @Option(names = VARIANT_OPTION, description = "Model variant (V0, V1, V2) whose LMRS options are added to the command line, "
+            + "options given explicitly keep their value.")
+    private Variant variant;
 
     /** Scenario name, prefix of all output files. */
     @Option(names = "--scenario", description = "Scenario name, prefix of all output files.", defaultValue = "merge")
@@ -479,6 +533,7 @@ public class OnRampMergeStudy extends AbstractSimulationScript
         {
             arguments.add(0, FULLER_OPTION + "=NONE");
         }
+        addVariantOptions(arguments);
         study.commandLine = new CommandLine(study);
         CliUtil.execute(study.commandLine, arguments.toArray(new String[0]));
         double[] time = arrayFromString(study.demandTimeString);
@@ -505,6 +560,33 @@ public class OnRampMergeStudy extends AbstractSimulationScript
                 System.exit(1);
             }
             throw exception;
+        }
+    }
+
+    /**
+     * Adds the options of the variant of option {@code --variant} (given as {@code --variant=<V>}) at the start of the
+     * arguments, except those whose option is given explicitly. The options of {@link LmrsFactory} hold a list of values, one
+     * per GTU type; given twice, the values would be appended rather than replaced, hence the explicit ones are not repeated.
+     * @param arguments command line arguments, changed in place
+     * @throws IllegalArgumentException if the variant is not one of {@link Variant}
+     */
+    static void addVariantOptions(final List<String> arguments)
+    {
+        Optional<String> name = arguments.stream().filter((arg) -> arg.startsWith(VARIANT_OPTION + "="))
+                .map((arg) -> arg.substring(VARIANT_OPTION.length() + 1)).findFirst();
+        if (name.isEmpty())
+        {
+            return;
+        }
+        List<String> options = Variant.valueOf(name.get()).options();
+        for (int i = options.size() - 1; i >= 0; i--)
+        {
+            String option = options.get(i);
+            String optionName = option.substring(0, option.indexOf('='));
+            if (arguments.stream().noneMatch((arg) -> arg.equals(optionName) || arg.startsWith(optionName + "=")))
+            {
+                arguments.add(0, option);
+            }
         }
     }
 
